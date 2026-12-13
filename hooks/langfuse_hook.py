@@ -47,6 +47,9 @@ except ValueError:
     MAX_CHARS = 20000
 
 MAX_OPERATOR_TAGS = 20
+
+# Stop and SessionEnd wait this long for a live firing that holds the session.
+SESSION_LOCK_TIMEOUT_S = 20.0
 MAX_OPERATOR_TAG_CHARS = 200
 
 # Bound for unresolved task notifications kept in the state file between runs.
@@ -447,6 +450,13 @@ def get_session_id_and_transcript_path(payload: Dict[str, Any]) -> Optional[Tupl
 def is_session_end_hook_payload(payload: Dict[str, Any]) -> bool:
     hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
     return hook_event_name == "SessionEnd"
+
+
+def is_live_hook_payload(payload: Dict[str, Any]) -> bool:
+    """True for the per-tool-call firing that ships finished observations of
+    the running turn while Claude keeps working."""
+    hook_event_name = payload.get("hook_event_name") or payload.get("hookEventName")
+    return hook_event_name == "PostToolUse"
 
 
 # ----------------- State file concurrency control -----------------
@@ -3148,6 +3158,73 @@ def remote_parent(langfuse: Langfuse, session_id: str, user_row_uuid: Any,
         return None
 
 
+class _OneSpanIdGenerator:
+    """Hands out one chosen span id, then defers to the tracer's own generator."""
+
+    def __init__(self, span_id: int, fallback: Any) -> None:
+        self._span_id = span_id
+        self._fallback = fallback
+
+    def generate_span_id(self) -> int:
+        span_id, self._span_id = self._span_id, None
+        return span_id if span_id else self._fallback.generate_span_id()
+
+    def generate_trace_id(self) -> int:
+        return self._fallback.generate_trace_id()
+
+
+@contextlib.contextmanager
+def forced_span_id(langfuse: Langfuse, span_id_hex: Optional[str]):
+    """Give the next span started on the Langfuse tracer the given id.
+
+    Live firings attach children to a root span id chosen up front; the root
+    itself is exported later, at the first non-live firing, and must get
+    that same id so the children nest under it. OTel has no start_span
+    argument for the id, so the tracer's id generator is swapped for one
+    call. Without a valid id, or on an SDK whose tracer has no id generator,
+    nothing changes and the root gets a fresh id.
+    """
+    tracer = getattr(langfuse, "_otel_tracer", None)
+    fallback = getattr(tracer, "id_generator", None)
+    if not is_valid_span_id_hex(span_id_hex) or fallback is None:
+        yield
+        return
+    tracer.id_generator = _OneSpanIdGenerator(int(span_id_hex, 16), fallback)
+    try:
+        yield
+    finally:
+        tracer.id_generator = fallback
+
+
+def get_turn_trace_id(langfuse: Langfuse, session_id: str, turn_num: int, turn: Turn,
+                      trace_seed: Optional[str] = None,
+                      parent_context: Optional[Tuple[str, str]] = None) -> Optional[str]:
+    """The trace id open_turn_root_span will give the turn, known before the
+    root exists: the launching application's trace, the seeded id, or the
+    session:user-row-uuid carrier id, in that order."""
+    if parent_context is not None:
+        return parent_context[0]
+    if trace_seed:
+        try:
+            trace_id = derive_turn_trace_id(trace_seed, turn_num)
+            if trace_id:
+                return trace_id
+        except Exception as e:
+            debug(f"trace id derivation failed for turn {turn_num}: {e}")
+    user_row_uuid = turn.user_msg.get("uuid")
+    if not isinstance(user_row_uuid, str) or not user_row_uuid:
+        return None
+    try:
+        return langfuse.create_trace_id(seed=f"{session_id}:{user_row_uuid}")
+    except Exception as e:
+        debug(f"trace id derivation failed for turn {turn_num}: {e}")
+        return None
+
+
+def new_span_id_hex() -> str:
+    return f"{random.getrandbits(64) or 1:016x}"
+
+
 def open_turn_root_span(langfuse: Langfuse, session_id: str, turn_num: int, turn: Turn,
                         transcript_path: Path, trace_seed: Optional[str] = None,
                         parent_context: Optional[Tuple[str, str]] = None) -> Any:
@@ -3232,7 +3309,8 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
               trace_seed: Optional[str] = None,
               parent_context: Optional[Tuple[str, str]] = None,
               workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
-              history_prefix: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+              history_prefix: Optional[List[Dict[str, Any]]] = None,
+              open_root: bool = True) -> Dict[str, Any]:
     """Emit a turn, resuming from prior firings' progress.
 
     With no progress and close=True this is the classic one-shot emission.
@@ -3244,6 +3322,11 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     at that moment — exported spans are immutable, so callers must not emit
     a turn whose root fields can provably still change (see
     turn_has_unresolved_async_activity).
+
+    With open_root=False (live firings, while the turn is still running)
+    the root is not exported at all: its span id is chosen now and kept in
+    progress["pending_root_span_id"], children attach to it, and the first
+    firing that opens the root gives it that id.
     """
     progress = dict(progress or {})
     cursor = EmissionCursor(
@@ -3265,11 +3348,26 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     with attribute_propagation:
         trace_span = None
         root_span_id = progress.get("root_span_id")
-        if not is_valid_span_id_hex(root_span_id):
-            trace_span = open_turn_root_span(
-                langfuse, session_id, turn_num, turn, transcript_path,
-                trace_seed=trace_seed, parent_context=parent_context,
+        if not is_valid_span_id_hex(root_span_id) and not open_root:
+            # Live firing: children go under the root span id chosen for the
+            # root that a later firing exports.
+            if not is_valid_span_id_hex(progress.get("pending_root_span_id")):
+                progress["pending_root_span_id"] = new_span_id_hex()
+                progress["trace_id"] = get_turn_trace_id(
+                    langfuse, session_id, turn_num, turn,
+                    trace_seed=trace_seed, parent_context=parent_context,
+                )
+            parent_otel_span = remote_parent(
+                langfuse, session_id, turn.user_msg.get("uuid"),
+                root_span_id=progress["pending_root_span_id"],
+                trace_id=progress.get("trace_id"),
             )
+        elif not is_valid_span_id_hex(root_span_id):
+            with forced_span_id(langfuse, progress.pop("pending_root_span_id", None)):
+                trace_span = open_turn_root_span(
+                    langfuse, session_id, turn_num, turn, transcript_path,
+                    trace_seed=trace_seed, parent_context=parent_context,
+                )
             root_span_id = getattr(trace_span, "id", None)
             progress["root_span_id"] = root_span_id
             progress["trace_id"] = getattr(trace_span, "trace_id", None)
@@ -3383,6 +3481,7 @@ def emit_ready_observations_of_open_turn(
     parent_context: Optional[Tuple[str, str]] = None,
     workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
     session_history: Optional[SessionHistory] = None,
+    live: bool = False,
 ) -> None:
     """Emit the held open turn once its async activity is provably resolved.
 
@@ -3393,6 +3492,10 @@ def emit_ready_observations_of_open_turn(
     progress advances in session_state.turn_progress. Exported roots are
     final — if a turn grows after a clean Stop, later firings still add
     children, but the root's output/end time stay as emitted.
+
+    Live firings (after each tool call) skip the async gate: they export no
+    root, only observations that are already complete, so nothing they send
+    can still change.
     """
     held_rows = session_state.open_turn.get("rows") if isinstance(session_state.open_turn, dict) else None
     if not isinstance(held_rows, list) or not held_rows:
@@ -3400,7 +3503,7 @@ def emit_ready_observations_of_open_turn(
     _, trailing_turn, _ = assemble_turns(held_rows, task_id_to_tool_use_id)
     if trailing_turn is None:
         return
-    if turn_has_unresolved_async_activity(trailing_turn):
+    if not live and turn_has_unresolved_async_activity(trailing_turn):
         # The turn provably continues (pending agent result or queued,
         # undelivered notification). Emitting now would freeze a wrong root
         # output forever; everything ships at the first clean Stop instead.
@@ -3432,6 +3535,7 @@ def emit_ready_observations_of_open_turn(
                 if session_history is not None
                 else None
             ),
+            open_root=not live,
         )
         session_state.turn_progress[user_row_uuid] = progress
     except Exception as e:
@@ -3444,10 +3548,15 @@ def emit_new_turns_from_transcript(
     transcript_path: Path,
     *,
     flush_deferred_agent_turns: bool = False,
+    live: bool = False,
 ) -> int:
     key = get_session_state_key(session_id, str(transcript_path))
 
-    with FileLock(get_session_lock_path(key)):
+    # A live firing never waits: if another firing holds the session, that
+    # one ships the same observations. Stop and SessionEnd wait longer, so a
+    # live firing in flight cannot make them skip the turn.
+    lock_timeout_s = 0.0 if live else SESSION_LOCK_TIMEOUT_S
+    with FileLock(get_session_lock_path(key), timeout_s=lock_timeout_s):
         with FileLock(LOCK_FILE):
             state = load_hook_state()
         session_state = get_session_state(state, key)
@@ -3512,6 +3621,7 @@ def emit_new_turns_from_transcript(
             parent_context=config.parent_context,
             workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
             session_history=session_history,
+            live=live,
         )
 
         # Known limitation (accepted, like the crash-between-emit-and-save
@@ -3567,6 +3677,12 @@ def main() -> int:
 
     session_id, transcript_path = hook_context
     flush_deferred_agent_turns = is_session_end_hook_payload(payload)
+    live = is_live_hook_payload(payload)
+    if live and not transcript_file_belongs_to_session(transcript_path, session_id):
+        # Tool calls inside subagents fire too. Their observations ship with
+        # the main session's turn, so only the main transcript is read here.
+        debug(f"live firing for {transcript_path.name} skipped: not the session's own transcript")
+        return 0
 
     langfuse = create_langfuse_client(config)
     if langfuse is None:
@@ -3579,6 +3695,7 @@ def main() -> int:
             session_id,
             transcript_path,
             flush_deferred_agent_turns=flush_deferred_agent_turns,
+            live=live,
         )
 
         dur = time.time() - start
@@ -3586,7 +3703,8 @@ def main() -> int:
         return 0
 
     except TimeoutError as e:
-        info(f"lock timeout, skipping: {e}")
+        # Expected for live firings: another firing is already shipping.
+        (debug if live else info)(f"lock timeout, skipping: {e}")
         return 0
 
     except Exception as e:

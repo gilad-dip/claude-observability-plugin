@@ -22,6 +22,10 @@ Restart Claude Code after installing, so that it loads the hook.
 Tracing covers the `claude` CLI and the desktop app in **Code** mode. Claude
 Desktop **Chat** mode runs no Claude Code hooks and is not traced.
 
+A long turn shows up while it runs: after each tool call, a background hook
+sends the model calls and tool calls that are already finished. The turn's top
+span (with its final answer) follows when the turn ends.
+
 ## Prerequisites
 
 The plugin needs [uv](https://docs.astral.sh/uv/) on `PATH`. The hook runs as a
