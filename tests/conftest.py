@@ -144,8 +144,10 @@ def read_fixture_jsonl() -> Any:
 
 
 class FakeOtelSpan:
-    def __init__(self, name: str, start_time: int | None, context: Any = None) -> None:
+    def __init__(self, name: str, start_time: int | None, context: Any = None,
+                 span_id: int | None = None) -> None:
         self.name = name
+        self.span_id = span_id
         self.start_time = start_time
         self.context = context
         self.attributes: dict[str, Any] = {}
@@ -157,12 +159,24 @@ class FakeOtelSpan:
         self.attributes[key] = value
 
 
-class FakeTracer:
-    def start_span(self, *, name: str, start_time: int | None = None, context: Any = None) -> FakeOtelSpan:
-        return FakeOtelSpan(name, start_time, context)
-
-
 _fake_observation_counter = itertools.count(1)
+
+
+class FakeIdGenerator:
+    def generate_span_id(self) -> int:
+        return next(_fake_observation_counter)
+
+    def generate_trace_id(self) -> int:
+        return next(_fake_observation_counter)
+
+
+class FakeTracer:
+    def __init__(self) -> None:
+        # Like the SDK tracer, ids come from a swappable id generator.
+        self.id_generator: Any = FakeIdGenerator()
+
+    def start_span(self, *, name: str, start_time: int | None = None, context: Any = None) -> FakeOtelSpan:
+        return FakeOtelSpan(name, start_time, context, span_id=self.id_generator.generate_span_id())
 
 
 class FakeObservation:
@@ -174,7 +188,7 @@ class FakeObservation:
         self.output: Any = None
         self.end_time: int | None = None
         # Mirror the SDK's hex id/trace_id attributes (span.py sets both).
-        n = next(_fake_observation_counter)
+        n = otel_span.span_id or next(_fake_observation_counter)
         self.id = f"{n:016x}"
         self.trace_id = f"{n:032x}"
 
