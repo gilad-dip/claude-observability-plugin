@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -867,6 +868,67 @@ def is_tool_result(row: Dict[str, Any]) -> bool:
     return False
 
 
+# ----------------- Private key masking -----------------
+PRIVATE_KEY_MASK = "***PRIVATE KEY***"
+
+# A line break inside a key, as text shows it: a real one, or an escaped "\n".
+# The Read tool also puts a line number and a tab before each line.
+_KEY_LINE_BREAK = r"(?:\s|\\+[nr]|\d+\t)*"
+
+# A PEM private key: the header, its long base64 lines, then the short last line and
+# the footer. Cut output has no footer. Code that only names the header does not match.
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    rf"(?:{_KEY_LINE_BREAK}[A-Za-z0-9+/=]{{40,}})+"
+    rf"(?:{_KEY_LINE_BREAK}[A-Za-z0-9+/=]*{_KEY_LINE_BREAK}-----END [A-Z ]*PRIVATE KEY-----)?"
+)
+
+# How "-----BEGIN" starts when the whole key is stored as base64 on one line.
+_BASE64_PEM_START = "LS0tLS1CRUdJTi"
+
+# Shorter pieces could also be ordinary text.
+_MIN_KEY_LINE_CHARS = 16
+
+def get_env_private_key_lines() -> List[str]:
+    """The base64 lines of every private key in the environment, longest first.
+
+    A command such as `env | sort` prints a key's lines out of order, where no
+    pattern can recognise them. The hook has the same environment as the
+    session's commands, so it can look for the exact lines.
+    """
+    lines: set = set()
+    for value in os.environ.values():
+        if "PRIVATE KEY-----" not in value and not value.startswith(_BASE64_PEM_START):
+            continue
+        for line in re.split(r"\s+|\\+[nr]", value):
+            if len(line) >= _MIN_KEY_LINE_CHARS and re.fullmatch(r"[A-Za-z0-9+/=]+", line):
+                lines.add(line)
+    return sorted(lines, key=len, reverse=True)
+
+ENV_PRIVATE_KEY_LINES = get_env_private_key_lines()
+
+def mask_private_keys(value: Any) -> Any:
+    """Replace private keys in every string of a parsed JSON value."""
+    if isinstance(value, str):
+        masked = _PEM_PRIVATE_KEY.sub(PRIVATE_KEY_MASK, value)
+        for line in ENV_PRIVATE_KEY_LINES:
+            masked = masked.replace(line, PRIVATE_KEY_MASK)
+        return masked
+    if isinstance(value, list):
+        return [mask_private_keys(item) for item in value]
+    if isinstance(value, dict):
+        return {key: mask_private_keys(item) for key, item in value.items()}
+    return value
+
+def parse_transcript_line(line: str) -> Any:
+    """Parse one transcript line, with private keys masked.
+
+    Masking happens here, not in the SDK's `mask` option: that one skips status
+    messages, and it runs after long text is cut, when half a key may be left.
+    """
+    return mask_private_keys(json.loads(line))
+
+
 # ----------------- Incremental transcript reading -----------------
 def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[List[Dict[str, Any]], SessionState]:
     """
@@ -922,7 +984,7 @@ def read_new_jsonl(transcript_path: Path, session_state: SessionState) -> Tuple[
         if not line:
             continue
         try:
-            msgs.append(json.loads(line))
+            msgs.append(parse_transcript_line(line))
         except Exception:
             continue
 
@@ -1773,7 +1835,7 @@ def get_workflow_journal_results(run_dir: Path) -> Dict[str, Any]:
         if not line:
             continue
         try:
-            journal_row = json.loads(line)
+            journal_row = parse_transcript_line(line)
         except Exception:
             continue
         if not isinstance(journal_row, dict) or journal_row.get("type") != "result":
@@ -3034,7 +3096,7 @@ def read_subagent_jsonl(path: Path) -> Optional[List[Dict[str, Any]]]:
         if not line:
             continue
         try:
-            row = json.loads(line)
+            row = parse_transcript_line(line)
         except Exception as e:
             info(f"transcript line skipped ({path}:{line_number}): {type(e).__name__}: {e}")
             continue
