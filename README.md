@@ -62,6 +62,13 @@ secret key is held in your OS keychain, not in a file.
 `/plugin configure` also lists the optional settings, such as the user ID,
 debug logging, and image capture, with their defaults.
 
+## Private Keys
+
+The hook replaces PEM private keys with `***PRIVATE KEY***` before it sends
+anything. It finds whole keys in any text, and single lines of the keys that are
+in Claude Code's environment variables. Other secrets, such as API tokens, are
+not masked.
+
 ## Updating
 
 Automatic updates are off for marketplaces outside Anthropic's, so you run the
